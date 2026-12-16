@@ -1,87 +1,35 @@
-import type { RoutineInfoSchemaType } from "@db-studio/shared/types";
-import { Badge } from "@db-studio/ui/badge";
 import { Button } from "@db-studio/ui/button";
+import { Spinner } from "@db-studio/ui/spinner";
+import { cn } from "@db-studio/ui/utils";
 import { useSearch } from "@tanstack/react-router";
-import { Copy, RotateCcw } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Copy } from "lucide-react";
+import type { ReactNode } from "react";
 import { toast } from "sonner";
-import { RoutineCodeEditor } from "../components/routine-code-editor";
+import { RunnerScreen } from "@/features/query-runner";
+import { useDatabaseStore } from "@/stores/database.store";
+import { RoutineTypeIcon } from "../components/routine-type-icon";
 import { useRoutines } from "../hooks/use-routines";
 
-const RoutineDetail = ({ routine }: { routine: RoutineInfoSchemaType }) => {
-	const definition = routine.definition;
-	const [code, setCode] = useState(definition ?? "");
-
-	useEffect(() => setCode(definition ?? ""), [definition]);
-
-	if (!definition) {
-		return (
-			<div className="flex size-full items-center justify-center text-sm text-muted-foreground">
-				The database did not expose this routine's source code.
-			</div>
-		);
-	}
-
-	const hasChanges = code !== definition;
-
-	return (
-		<div className="flex size-full flex-col overflow-hidden">
-			<header className="flex min-h-14 shrink-0 items-center gap-3 border-b border-border px-4">
-				<div className="min-w-0">
-					<h1 className="truncate font-mono text-sm font-medium">
-						{routine.schemaName ? `${routine.schemaName}.` : ""}
-						{routine.routineName}
-					</h1>
-					<p className="truncate font-mono text-xs text-muted-foreground">
-						{routine.signature || "No arguments"}
-						{routine.returnType ? ` → ${routine.returnType}` : ""}
-					</p>
-				</div>
-				<Badge
-					variant="secondary"
-					className="capitalize"
-				>
-					{routine.routineType}
-				</Badge>
-				{routine.language && <Badge variant="outline">{routine.language}</Badge>}
-				{hasChanges && <Badge variant="outline">Unsaved changes</Badge>}
-				<div className="ml-auto flex items-center gap-1">
-					{hasChanges && (
-						<Button
-							type="button"
-							variant="ghost"
-							size="sm"
-							onClick={() => setCode(definition)}
-						>
-							<RotateCcw className="size-4" />
-							Reset
-						</Button>
-					)}
-					<Button
-						type="button"
-						variant="ghost"
-						size="sm"
-						onClick={() => {
-							void navigator.clipboard.writeText(code);
-							toast.success("Routine code copied");
-						}}
-					>
-						<Copy className="size-4" />
-						Copy code
-					</Button>
-				</div>
-			</header>
-			<div className="min-h-0 flex-1">
-				<RoutineCodeEditor
-					value={code}
-					onChange={setCode}
-				/>
-			</div>
-		</div>
-	);
-};
+const ScreenMessage = ({
+	className,
+	children,
+}: {
+	className?: string;
+	children: ReactNode;
+}) => (
+	<div
+		className={cn(
+			"flex flex-1 items-center justify-center text-sm text-muted-foreground",
+			className,
+		)}
+	>
+		{children}
+	</div>
+);
 
 export const RoutinesScreen = () => {
+	const { selectedDatabase } = useDatabaseStore();
+
 	const {
 		routine: name,
 		schema,
@@ -103,40 +51,74 @@ export const RoutinesScreen = () => {
 
 	if (isLoadingRoutines) {
 		return (
-			<div className="size-full flex items-center justify-center text-muted-foreground">
-				Loading routines…
-			</div>
+			<ScreenMessage>
+				<Spinner size="size-6" />
+			</ScreenMessage>
 		);
 	}
 
 	if (errorRoutines) {
 		return (
-			<div className="size-full flex items-center justify-center text-destructive">
+			<ScreenMessage className="text-destructive">
 				Failed to load routines: {errorRoutines.message}
-			</div>
+			</ScreenMessage>
 		);
 	}
 
-	if (!name) {
-		return (
-			<div className="size-full flex items-center justify-center text-sm text-muted-foreground">
-				Select a procedure or function from the sidebar to view its code.
-			</div>
-		);
-	}
+	if (!name) return <ScreenMessage>Select a routine to open it</ScreenMessage>;
 
-	if (!routine) {
-		return (
-			<div className="size-full flex items-center justify-center text-sm text-muted-foreground">
-				This routine is no longer available. Select another one from the sidebar.
-			</div>
-		);
-	}
+	if (!routine) return <ScreenMessage>This routine no longer exists</ScreenMessage>;
+
+	// Without source (encrypted or wrapped routines) the runner still opens, to call the routine.
+	const { definition } = routine;
 
 	return (
-		<RoutineDetail
-			key={`${routine.schemaName ?? ""}\u0000${routine.routineName}\u0000${routine.signature ?? ""}\u0000${routine.routineType}`}
-			routine={routine}
-		/>
+		<div className="flex flex-1 flex-col overflow-hidden">
+			<header className="flex h-8 shrink-0 items-center border-b border-border bg-background text-sm">
+				<div className="flex min-w-0 flex-1 items-center gap-2 px-3">
+					<RoutineTypeIcon
+						routineType={routine.routineType}
+						className="size-3.5 text-muted-foreground"
+					/>
+					<h1 className="truncate font-medium">
+						{routine.schemaName && (
+							<span className="text-muted-foreground/60">{routine.schemaName}.</span>
+						)}
+						{routine.routineName}
+					</h1>
+					<span className="truncate text-xs text-muted-foreground">
+						({routine.signature ?? "…"}){routine.returnType && ` → ${routine.returnType}`}
+					</span>
+				</div>
+				{routine.language && (
+					<span className="shrink-0 px-2 text-xs text-muted-foreground">
+						{routine.language}
+					</span>
+				)}
+				{definition && (
+					<Button
+						size="segment"
+						type="button"
+						variant="ghost"
+						className="border-r-0 border-l border-border text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+						aria-label="Copy the routine definition"
+						onClick={() => {
+							void navigator.clipboard.writeText(definition);
+							toast.success("Routine code copied");
+						}}
+					>
+						Copy definition <Copy />
+					</Button>
+				)}
+			</header>
+			<RunnerScreen
+				key={`${selectedDatabase}\u0000${routine.schemaName ?? ""}\u0000${routine.routineName}\u0000${routine.signature ?? ""}\u0000${routine.routineType}`}
+				initialQuery={
+					definition ??
+					`-- The database does not expose the source of ${routine.routineName}.\n-- Call it here.\n`
+				}
+				embedded
+			/>
+		</div>
 	);
 };

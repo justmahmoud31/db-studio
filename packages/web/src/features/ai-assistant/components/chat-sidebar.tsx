@@ -1,16 +1,21 @@
-import { CHAT_SUGGESTIONS } from "@db-studio/shared/constants";
 import { Button } from "@db-studio/ui/button";
+import { SheetClose } from "@db-studio/ui/sheet";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@db-studio/ui/tooltip";
 import { fetchServerSentEvents, useChat } from "@tanstack/ai-react";
-import { Plus } from "lucide-react";
+import { Plus, Table2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { SheetSidebar } from "@/components/sheet-sidebar";
 import { aiByok, HOSTED_AI_PROVIDER, useAiSettingsStore } from "@/features/settings";
-import { chatUrl, requestHeaders } from "@/shared/api";
+import { useDatabaseEngine } from "@/hooks/use-database-engine";
+import { useTablesList } from "@/hooks/use-tables-list";
+import { chatUrl, getConnectionId, requestHeaders } from "@/shared/api";
 import { useDatabaseStore } from "@/stores/database.store";
 import { useOverlayStore } from "@/stores/overlay.store";
+import { useActiveView } from "../hooks/use-active-view";
 import { useAiQuota } from "../hooks/use-ai-quota";
 import { useAssistantRequestStore } from "../stores/assistant-request.store";
+import { conversationKey, useChatHistoryStore } from "../stores/chat-history.store";
+import { starterSuggestions } from "../utils/starter-suggestions";
 import { Conversation, ConversationContent, ConversationScrollButton } from "./conversation";
 import { LoadingText } from "./loading-text";
 import {
@@ -37,23 +42,56 @@ interface ChatController {
 
 interface ChatSidebarContentProps {
 	db: string;
+	historyKey: string;
 	onControllerReady: (controller: ChatController) => void;
 }
 
-// `useChat` captures `body` only at initial mount (via useMemo([clientId])).
-// Keying this inner component on `db` forces a remount when the database
-// changes, so the ChatClient is rebuilt with a fresh body.
-const ChatSidebarContent = ({ db, onControllerReady }: ChatSidebarContentProps) => {
+// Keyed on `historyKey`, so each database gets its own chat client, seeded with the conversation
+// saved for it. `useChat` hands later `body` and `forwardedProps` values to the same client, so
+// settings and the open table change per message without restarting the conversation.
+const ChatSidebarContent = ({
+	db,
+	historyKey,
+	onControllerReady,
+}: ChatSidebarContentProps) => {
 	const [text, setText] = useState("");
 	const [errorMessage, setErrorMessage] = useState<string | null>(null);
 	const { openOverlay } = useOverlayStore();
-	const { pendingPrompt, consumePrompt } = useAssistantRequestStore();
+
+	const { pendingPrompt, consumePrompt, draftingQuery, stopDraftingQuery } =
+		useAssistantRequestStore();
+
+	const textareaRef = useRef<HTMLTextAreaElement>(null);
+	const dataModel = useDatabaseEngine()?.dataModel ?? "relational";
+	const { tablesList = [] } = useTablesList();
+
+	const suggestions = starterSuggestions(
+		dataModel,
+		tablesList.map((table) => table.tableName),
+	);
+
 	const { includeSchemaInAiContext, model } = useAiSettingsStore();
-	const { provider, isByokReady, usesHostedQuota, refetchRateLimit, canSend } = useAiQuota();
+
+	const {
+		provider,
+		isByokReady,
+		usesHostedQuota,
+		quotaUnavailable,
+		quotaExhausted,
+		refetchRateLimit,
+		canSend,
+	} = useAiQuota();
+
+	// The open table is schema metadata, so it is shared only while the schema is.
+	const activeView = useActiveView();
+	const sharedView = includeSchemaInAiContext ? activeView : {};
+	const { activeTable, activeSchema } = sharedView;
 
 	const { messages, sendMessage, isLoading, clear, stop } = useChat({
 		connection: fetchServerSentEvents(chatUrl(), () => ({ headers: requestHeaders() })),
-		body: { db, includeSchema: includeSchemaInAiContext },
+		body: { db, includeSchema: includeSchemaInAiContext, ...sharedView },
+		// Read once: the client takes initial messages only when it is created.
+		initialMessages: useChatHistoryStore.getState().conversations[historyKey],
 		byok: aiByok,
 		forwardedProps: { provider, model },
 		onError: (error) => setErrorMessage(error.message),
@@ -74,6 +112,17 @@ const ChatSidebarContent = ({ db, onControllerReady }: ChatSidebarContentProps) 
 	}, [canSend, consumePrompt, isByokReady, isLoading, pendingPrompt, sendMessage]);
 
 	useEffect(() => {
+		useChatHistoryStore.getState().saveConversation(historyKey, messages);
+	}, [historyKey, messages]);
+
+	// The sheet mounts this content each time it opens, so this puts the cursor in the input on
+	// every open, and again when a "Generate with AI" request arrives while it is already open.
+	// Radix leaves focus where it is when it is already inside the sheet.
+	useEffect(() => {
+		textareaRef.current?.focus();
+	}, [draftingQuery]);
+
+	useEffect(() => {
 		onControllerReady({
 			clear: () => {
 				clear();
@@ -88,12 +137,14 @@ const ChatSidebarContent = ({ db, onControllerReady }: ChatSidebarContentProps) 
 		if (!message || isLoading) return;
 
 		setErrorMessage(null);
+		stopDraftingQuery();
 		sendMessage(message);
 		setText("");
 	};
 
 	const handleSuggestionClick = (suggestion: string) => {
 		setErrorMessage(null);
+		stopDraftingQuery();
 		sendMessage(suggestion);
 		setText("");
 	};
@@ -177,7 +228,25 @@ const ChatSidebarContent = ({ db, onControllerReady }: ChatSidebarContentProps) 
 						{errorMessage}
 					</div>
 				)}
-				{!canSend && (
+				{!canSend && quotaUnavailable && (
+					<div className="mx-4 rounded-lg border p-3 text-sm">
+						<p className="text-muted-foreground">
+							AI service is currently unreachable. Check your internet connection or proxy
+							settings.
+						</p>
+						<Button
+							type="button"
+							variant="outline"
+							size="sm"
+							className="mt-2"
+							onClick={() => void refetchRateLimit()}
+						>
+							Retry
+						</Button>
+					</div>
+				)}
+				{/* Not while the hosted quota is loading or unknown: only a quota the proxy reported. */}
+				{!canSend && (provider !== HOSTED_AI_PROVIDER || quotaExhausted) && (
 					<div className="mx-4 rounded-lg border p-3 text-sm">
 						<p className="text-muted-foreground">
 							{provider === HOSTED_AI_PROVIDER
@@ -197,7 +266,7 @@ const ChatSidebarContent = ({ db, onControllerReady }: ChatSidebarContentProps) 
 				)}
 				{messages.length === 0 && canSend && (
 					<Suggestions className="px-4">
-						{CHAT_SUGGESTIONS.map((suggestion) => (
+						{suggestions.map((suggestion) => (
 							<Suggestion
 								key={suggestion}
 								onClick={() => handleSuggestionClick(suggestion)}
@@ -211,12 +280,26 @@ const ChatSidebarContent = ({ db, onControllerReady }: ChatSidebarContentProps) 
 				)}
 
 				<div className="w-full px-4 pb-4">
+					{activeTable && (
+						<p className="mb-2 flex items-center gap-1.5 text-muted-foreground">
+							<Table2 className="size-3.5" />
+							Viewing
+							<span className="font-medium text-foreground">
+								{activeSchema ? `${activeSchema}.${activeTable}` : activeTable}
+							</span>
+						</p>
+					)}
 					<PromptInput onSubmit={handleSubmit}>
 						<PromptInputBody>
 							<PromptInputTextarea
+								ref={textareaRef}
 								onChange={(event) => setText(event.target.value)}
 								value={text}
-								placeholder="Type a message..."
+								placeholder={
+									draftingQuery
+										? "Describe the query you need: what to find, filter, or change..."
+										: "Type a message..."
+								}
 							/>
 						</PromptInputBody>
 
@@ -225,7 +308,8 @@ const ChatSidebarContent = ({ db, onControllerReady }: ChatSidebarContentProps) 
 								className="h-8!"
 								status={status}
 								onClick={isLoading ? handleStop : undefined}
-								disabled={!canSend}
+								// While a reply streams this is Stop, which must work even if the quota just ran out.
+								disabled={!isLoading && !canSend}
 							/>
 						</PromptInputFooter>
 					</PromptInput>
@@ -238,8 +322,9 @@ const ChatSidebarContent = ({ db, onControllerReady }: ChatSidebarContentProps) 
 export const ChatSidebar = () => {
 	const { isOverlayOpen, closeOverlay } = useOverlayStore();
 	const { selectedDatabase } = useDatabaseStore();
-	const { includeSchemaInAiContext, provider, model } = useAiSettingsStore();
-	const { rateLimit, hasPersonalKey } = useAiQuota();
+	const historyKey = selectedDatabase && conversationKey(getConnectionId(), selectedDatabase);
+	const { rateLimit, hasPersonalKey, quotaUnavailable } = useAiQuota();
+	const { stopDraftingQuery } = useAssistantRequestStore();
 
 	const [controller, setController] = useState<ChatController | null>(null);
 	const controllerSetterRef = useRef((next: ChatController) => setController(next));
@@ -249,7 +334,7 @@ export const ChatSidebar = () => {
 			title="AI Assistant"
 			cta={
 				<div className="flex items-center gap-2">
-					{rateLimit && !hasPersonalKey && (
+					{rateLimit && !hasPersonalKey && !quotaUnavailable && (
 						<Tooltip>
 							<TooltipTrigger asChild>
 								<span className="text-xs px-2 py-1 cursor-default text-muted-foreground">
@@ -274,21 +359,39 @@ export const ChatSidebar = () => {
 							New Chat
 						</Button>
 					)}
+
+					<SheetClose asChild>
+						<Button
+							type="button"
+							variant="ghost"
+							size="icon-lg"
+							aria-label="Close AI Assistant"
+						>
+							<X />
+						</Button>
+					</SheetClose>
 				</div>
 			}
+			// The X sits in the header row, beside New Chat, instead of overlapping it.
 			closeButton={false}
+			// Non-modal, so the runner stays usable beside the chat: working there must not close it.
+			modal={false}
+			onFocusOutside={(event) => event.preventDefault()}
+			onPointerDownOutside={(event) => event.preventDefault()}
 			open={isOverlayOpen("chat.assistant")}
 			size="max-w-2xl!"
 			contentClassName="p-0 flex flex-col h-[calc(100vh-4rem)] flex-1"
 			onOpenChange={(open) => {
 				if (!open) {
 					closeOverlay("chat.assistant");
+					stopDraftingQuery();
 				}
 			}}
 		>
-			{selectedDatabase ? (
+			{historyKey && selectedDatabase ? (
 				<ChatSidebarContent
-					key={`${selectedDatabase}:${includeSchemaInAiContext}:${provider}:${model}`}
+					key={historyKey}
+					historyKey={historyKey}
 					db={selectedDatabase}
 					onControllerReady={controllerSetterRef.current}
 				/>

@@ -1,26 +1,13 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { createServer } from "node:net";
 import path from "node:path";
 import { app } from "electron";
 import type { Logger } from "./log";
+import { allocatePort, preferredPort } from "./port";
+import { serverEnv } from "./server-env";
 
 const READY_TIMEOUT_MS = 20_000;
 const READY_POLL_MS = 250;
 const TAIL_LINES = 10;
-
-const freePort = () =>
-	new Promise<number>((resolve, reject) => {
-		const probe = createServer();
-		probe.on("error", reject);
-		probe.listen(0, "127.0.0.1", () => {
-			const address = probe.address();
-			probe.close(() =>
-				typeof address === "object" && address
-					? resolve(address.port)
-					: reject(new Error("Could not allocate a port")),
-			);
-		});
-	});
 
 /**
  * Starts the server CLI without a database URL; its /connect page takes it from there. Resolves
@@ -32,7 +19,7 @@ export const startServer = async (
 	const dev = !app.isPackaged;
 
 	// Dev: cwd must be packages/server, where development mode looks for ../web/dist.
-	// Packaged: resources/server, so loadEnv() finds no project .env walking up from the cwd.
+	// Packaged: resources/server, so loadEnv() finds no project .env or .env.local walking up from the cwd.
 	const serverDir = dev
 		? path.resolve(__dirname, "../../server")
 		: path.join(process.resourcesPath, "server");
@@ -41,23 +28,14 @@ export const startServer = async (
 	// Dev runs the workspace node_modules, built for the system Node ABI. Packaged runs Electron
 	// as Node against the staged install.
 	const command = dev ? (process.env.DB_STUDIO_DESKTOP_NODE ?? "node") : process.execPath;
-	const port = await freePort();
+	const port = await allocatePort(preferredPort(process.env));
 	const url = `http://127.0.0.1:${port}`;
 
 	const child = spawn(command, [entry], {
 		cwd: serverDir,
 		stdio: ["ignore", "pipe", "pipe"],
 		windowsHide: true,
-		env: {
-			...process.env,
-			ELECTRON_RUN_AS_NODE: "1",
-			NODE_ENV: dev ? "development" : "production",
-			HOST: "127.0.0.1",
-			PORT: String(port),
-			// The log file wants plain text; picocolors (the CLI's colors) lets NO_COLOR win over
-			// an inherited FORCE_COLOR.
-			NO_COLOR: "1",
-		},
+		env: serverEnv(process.env, { port, dev }),
 	});
 
 	// Registered at spawn so a quit during startup cannot orphan the child.

@@ -1,9 +1,11 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { log } from "@clack/prompts";
 import { DEFAULTS } from "@db-studio/shared/constants";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { main } from "@/index.js";
+import { closeAllConnections, listOpenConnections } from "@/open-connections.js";
 
 // The real CLI runs against a real .env file; only the terminal output and the HTTP listener
 // are replaced, so the test sees where the server would listen.
@@ -51,14 +53,16 @@ const run = async (env: string, cliArgs: string[] = []) => {
 describe("main configuration resolution", () => {
 	beforeEach(() => {
 		listen.mockClear();
+		vi.mocked(log.warn).mockClear();
 		dir = mkdtempSync(join(tmpdir(), "db-studio-main-"));
-		process.env = { ...initialEnv };
+		process.env = { ...initialEnv, DB_STUDIO_CONFIG_DIR: join(dir, "config") };
 		delete process.env.PORT;
 		delete process.env.HOST;
 		delete process.env.DATABASE_URL;
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		await closeAllConnections();
 		process.env = { ...initialEnv };
 		process.argv = initialArgv;
 		rmSync(dir, { recursive: true, force: true });
@@ -97,6 +101,46 @@ describe("main configuration resolution", () => {
 		cli.program = new Command();
 
 		await expect(main()).rejects.toThrow(`No .env file at ${missing}`);
+		expect(listen).not.toHaveBeenCalled();
+	});
+
+	// Nothing listens on port 1, so connecting is refused at once.
+	const STALE_URL = "postgres://user:secret@127.0.0.1:1/dead";
+
+	// A stale DATABASE_URL in .env or the shell made the CLI exit before it listened, so the
+	// Connect page, where the user could pick another database, never opened.
+	it.each([
+		["the .env file", () => `DATABASE_URL=${STALE_URL}\n`],
+		[
+			"the environment",
+			() => {
+				process.env.DATABASE_URL = STALE_URL;
+
+				return "";
+			},
+		],
+	])("still listens when the DATABASE_URL from %s is unreachable", async (_, setup) => {
+		expect(await run(setup())).toMatchObject({ port: DEFAULTS.PORT });
+
+		const warning = String(vi.mocked(log.warn).mock.calls.at(-1)?.[0]);
+		expect(warning).toContain("Choose or fix a connection in the browser");
+		expect(warning).not.toContain("secret");
+	});
+
+	// The shell's DATABASE_URL lost to the one in .env, so `DATABASE_URL=… npx db-studio` in a
+	// project with its own .env opened the project's database instead.
+	it("connects to the environment's DATABASE_URL over the one in .env", async () => {
+		const shellUrl = `sqlite://${join(dir, "shell.sqlite")}`;
+		process.env.DATABASE_URL = shellUrl;
+
+		await run(`DATABASE_URL=${STALE_URL}\n`);
+
+		expect(listOpenConnections().map(([, connection]) => connection.url)).toEqual([shellUrl]);
+		expect(log.warn).not.toHaveBeenCalled();
+	});
+
+	it("refuses to start when the --database-url is unreachable", async () => {
+		await expect(run("", ["--database-url", STALE_URL])).rejects.toThrow("Could not connect");
 		expect(listen).not.toHaveBeenCalled();
 	});
 });

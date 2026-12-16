@@ -1,3 +1,4 @@
+import { Button } from "@db-studio/ui/button";
 import { Spinner } from "@db-studio/ui/spinner";
 import { useQueryState } from "nuqs";
 import { useEffect, useMemo } from "react";
@@ -5,8 +6,32 @@ import { SidebarListTablesItem } from "@/components/sidebar/sidebar-list-tables-
 import { EditTableSheet } from "@/features/schema";
 import { useDatabaseEngine } from "@/hooks/use-database-engine";
 import { useTablesList } from "@/hooks/use-tables-list";
+import { type ApiError, apiErrorMessage } from "@/shared/api";
 import { CONSTANTS } from "@/utils/constants";
 import { tableId } from "@/utils/table-id";
+
+export const SIDEBAR_TABLES_LIST_ID = "sidebar-tables-list";
+
+// ArrowUp/ArrowDown step through the table links; ArrowUp on the first returns to the search.
+const handleListKeyDown = (event: React.KeyboardEvent<HTMLUListElement>) => {
+	if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+
+	const links = Array.from(event.currentTarget.querySelectorAll<HTMLAnchorElement>("a"));
+	const index = links.findIndex((link) => link === document.activeElement);
+
+	if (index === -1) return;
+
+	event.preventDefault();
+	const next = links[index + (event.key === "ArrowDown" ? 1 : -1)];
+
+	if (next) {
+		next.focus();
+	} else if (event.key === "ArrowUp") {
+		document
+			.querySelector<HTMLInputElement>(`[aria-controls="${SIDEBAR_TABLES_LIST_ID}"]`)
+			?.focus();
+	}
+};
 
 export const SidebarListTables = () => {
 	const [searchTerm] = useQueryState(CONSTANTS.SIDEBAR_SEARCH, {
@@ -19,7 +44,13 @@ export const SidebarListTables = () => {
 
 	const engine = useDatabaseEngine();
 
-	const { tablesList = [], isLoadingTablesList, errorTablesList } = useTablesList();
+	const {
+		tablesList = [],
+		isLoadingTablesList,
+		errorTablesList,
+		isFetchingTablesList,
+		refetchTablesList,
+	} = useTablesList();
 
 	const schemas = useMemo(
 		() =>
@@ -70,9 +101,30 @@ export const SidebarListTables = () => {
 	}
 
 	if (errorTablesList) {
+		// SAFETY: the error comes from an API request, and every failed request rejects with ApiError.
+		const { status } = errorTablesList as ApiError;
+
 		return (
-			<div className="flex-1 overflow-y-auto pb-3 h-full flex items-center justify-center">
-				Error: {errorTablesList.message}
+			<div
+				role="alert"
+				className="flex-1 h-full flex flex-col items-center justify-center gap-2 px-4 pb-3 text-center text-xs"
+			>
+				<p className="font-medium">
+					{/* The server answers 503 when the database refuses, drops or times out the connection. */}
+					{status === 503 ? "Database unreachable" : "Could not load tables"}
+				</p>
+				<p className="text-muted-foreground break-words">
+					{apiErrorMessage(errorTablesList, "Something went wrong")}
+				</p>
+				<Button
+					type="button"
+					variant="outline"
+					size="sm"
+					disabled={isFetchingTablesList}
+					onClick={() => void refetchTablesList()}
+				>
+					Retry
+				</Button>
 			</div>
 		);
 	}
@@ -81,7 +133,10 @@ export const SidebarListTables = () => {
 		<>
 			<div className="flex-1 overflow-y-auto pb-3">
 				{filteredTables && filteredTables.length > 0 ? (
-					<ul>
+					<ul
+						id={SIDEBAR_TABLES_LIST_ID}
+						onKeyDown={handleListKeyDown}
+					>
 						{filteredTables?.map((table) => (
 							<SidebarListTablesItem
 								key={tableId(table)}
@@ -95,7 +150,7 @@ export const SidebarListTables = () => {
 					</ul>
 				) : searchTerm ? (
 					<div className="flex-1 overflow-y-auto pb-3 h-full flex items-center justify-center">
-						No tables found matching
+						No tables match “{searchTerm}”
 					</div>
 				) : (
 					<div className="flex-1 overflow-y-auto pb-3 h-full flex items-center justify-center">

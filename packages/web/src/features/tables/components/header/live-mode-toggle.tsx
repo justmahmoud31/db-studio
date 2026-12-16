@@ -19,12 +19,15 @@ export const LiveModeToggle = () => {
 		tooltipText = "Live mode: Active";
 	} else if (isLive && status === "disconnected") {
 		tooltipText = "Live mode: Disconnected. Attempting to reconnect...";
+	} else if (status === "disconnected") {
+		tooltipText = "Live mode stopped: the database is not responding. Click to resume.";
 	}
 
 	return (
 		<Tooltip>
 			<TooltipTrigger asChild>
 				<Button
+					size="segment"
 					type="button"
 					variant="ghost"
 					onClick={handleToggle}
@@ -32,7 +35,7 @@ export const LiveModeToggle = () => {
 					aria-pressed={isLive}
 					data-active={isLive}
 					className={cn(
-						"h-8! px-2.5 border-l-0 border-y-0 border-r border-border rounded-none text-xs font-medium gap-1.5 flex items-center text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors",
+						"border-l-0 border-r border-border text-muted-foreground hover:text-foreground hover:bg-muted/60",
 						isLive && "text-foreground",
 					)}
 				>
@@ -49,13 +52,18 @@ export const LiveModeToggle = () => {
 								"bg-emerald-500": isLive && status === "healthy",
 								"bg-amber-500": isLive && status === "disconnected",
 								"bg-amber-400": !isLive && status === "paused",
-								"bg-muted-foreground/40": !isLive && status !== "paused",
+								"bg-destructive": !isLive && status === "disconnected",
+								"bg-muted-foreground/40":
+									!isLive && status !== "paused" && status !== "disconnected",
 							})}
 						/>
 					</span>
 					<span>Live</span>
 					{status === "paused" && (
 						<span className="text-[10px] text-amber-500 font-normal">(Paused)</span>
+					)}
+					{!isLive && status === "disconnected" && (
+						<span className="text-[10px] text-destructive font-normal">(Stopped)</span>
 					)}
 				</Button>
 			</TooltipTrigger>

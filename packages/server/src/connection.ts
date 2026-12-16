@@ -8,6 +8,7 @@ import {
 import { normalizeConnectionUrl, parseConnectionUrl, urlDbType } from "@/connection-url.js";
 import {
 	findSavedConnection,
+	isSampleDatabaseUrl,
 	listSavedConnections,
 	maskConnectionUrl,
 	recordConnection,
@@ -17,6 +18,7 @@ import {
 } from "@/connections-store.js";
 import { checkConnection } from "@/connectors/index.js";
 import { HTTPException } from "@/http-exception.js";
+import { captureServerEvent } from "@/observability.js";
 import {
 	assertCanOpenReadOnly,
 	closeConnection,
@@ -37,15 +39,84 @@ import { sanitizeErrorMessage } from "@/sanitize-error.js";
  */
 let opening: Promise<unknown> = Promise.resolve();
 
-const queued = <T>(run: () => Promise<T>): Promise<T> => {
+export const queued = <T>(run: () => Promise<T>): Promise<T> => {
 	const result = opening.then(run);
 	opening = result.catch(() => {});
 
 	return result;
 };
 
-const message = (error: unknown) =>
-	sanitizeErrorMessage(error instanceof Error ? error.message : String(error));
+/**
+ * What went wrong, never blank: Node's `AggregateError` for `localhost` (one refusal per
+ * address) has an empty message, and `fetch failed` keeps its reason in `cause`.
+ */
+const reason = (error: unknown): string => {
+	if (!(error instanceof Error)) return String(error);
+
+	if (error instanceof AggregateError) {
+		const inner = error.errors.map(reason).find(Boolean);
+
+		if (inner) return inner;
+	}
+
+	if ((!error.message || error.message === "fetch failed") && error.cause !== undefined) {
+		return reason(error.cause) || error.message || error.name;
+	}
+
+	return error.message || error.name;
+};
+
+/**
+ * What to check next, by the driver's error code: its text alone rarely says. `connect_failed`
+ * reports the codes that get no hint, so the common ones can be added here.
+ */
+const CONNECT_HINTS: Array<[codes: string[], hint: string]> = [
+	[
+		["ECONNREFUSED"],
+		"Nothing is listening at that host and port: check that the database is running and the port is right.",
+	],
+	[["ENOTFOUND", "EAI_AGAIN"], "That host name does not resolve: check it for typos."],
+	[
+		["ETIMEDOUT", "ETIMEOUT", "CONNECT_TIMEOUT"],
+		"The host did not answer: check the host, the port, and any firewall or VPN in between.",
+	],
+	[
+		// PostgreSQL, MySQL, SQL Server, Oracle, Redis, MongoDB, ClickHouse
+		["28P01", "ER_ACCESS_DENIED_ERROR", "ELOGIN", "ORA-01017", "WRONGPASS", "18", "516"],
+		"Check the user name and password.",
+	],
+	[["3D000", "ER_BAD_DB_ERROR"], "Check the database name at the end of the URL."],
+];
+
+/**
+ * The hint for `error`'s own code, else for an error it wraps: SQL Server's ESOCKET keeps the
+ * refusal in `originalError`, then `cause`, then one `AggregateError` entry per address.
+ */
+const hintFor = (error: unknown): string | undefined => {
+	if (!(error instanceof Error)) return undefined;
+
+	const code = errorFields(error).error_code;
+
+	// SQL Server raises every server error during login as ELOGIN; only this one is the credentials.
+	const known =
+		code === "ELOGIN" && !error.message.startsWith("Login failed for user") ? undefined : code;
+
+	const originalError = "originalError" in error ? error.originalError : undefined;
+	const inner = error instanceof AggregateError ? error.errors : [];
+
+	return (
+		(known && CONNECT_HINTS.find(([codes]) => codes.includes(known))?.[1]) ||
+		[error.cause, originalError, ...inner].map(hintFor).find(Boolean)
+	);
+};
+
+/** The reason a URL could not be opened, without the credentials or URL a driver echoes. */
+export const connectFailureMessage = (error: unknown) => {
+	const message = sanitizeErrorMessage(reason(error));
+	const hint = hintFor(error);
+
+	return hint ? `${message.replace(/\.$/, "")}. ${hint}` : message;
+};
 
 /** Already open: a second client on the same DuckDB file would fail to lock it. */
 const reuseOpen = (url: string, readOnly: boolean) =>
@@ -59,8 +130,12 @@ const open = async (candidate: OpenConnection): Promise<string> => {
 		await checkConnection(candidate.connector);
 	} catch (error) {
 		await candidate.connector.close().catch(() => {});
+		captureServerEvent({
+			event: "connect_failed",
+			properties: { db_type: candidate.parsed.dbType, ...errorFields(error) },
+		});
 		throw new HTTPException(400, {
-			message: `Could not connect: ${message(error)}`,
+			message: `Could not connect: ${connectFailureMessage(error)}`,
 			cause: error,
 		});
 	}
@@ -74,26 +149,31 @@ const open = async (candidate: OpenConnection): Promise<string> => {
 /**
  * Test `rawUrl`, open it and save it; resolves to its connection id. With `requireExistingFile`,
  * a SQLite or DuckDB path that does not exist is refused instead of created: a typo in the
- * browser should not leave an empty database file behind.
+ * browser should not leave an empty database file behind. With `readOnly`, it opens read-only
+ * (400 for an engine that cannot) and is saved read-only. `name` names it when it is first saved.
  */
 export const connect = (
 	rawUrl: string,
-	{ requireExistingFile = false }: { requireExistingFile?: boolean } = {},
+	{
+		requireExistingFile = false,
+		readOnly: requestedReadOnly = false,
+		name,
+	}: { requireExistingFile?: boolean; readOnly?: boolean; name?: string } = {},
 ): Promise<string> => {
 	const url = normalizeConnectionUrl(rawUrl);
 
 	return queued(async () => {
 		// A pasted URL of a read-only saved connection opens read-only too.
-		const readOnly = (await listSavedConnections()).some(
-			(c) => c.readOnly && sameConnection(c.url, url),
-		);
+		const readOnly =
+			requestedReadOnly ||
+			(await listSavedConnections()).some((c) => c.readOnly && sameConnection(c.url, url));
 
 		let candidate: OpenConnection;
 
 		try {
 			candidate = createConnection(url, readOnly);
 		} catch (error) {
-			throw new HTTPException(400, { message: message(error), cause: error });
+			throw new HTTPException(400, { message: connectFailureMessage(error), cause: error });
 		}
 
 		const { file, inMemory } = candidate.parsed;
@@ -105,7 +185,7 @@ export const connect = (
 		}
 
 		const id = reuseOpen(url, readOnly) ?? (await open(candidate));
-		await recordConnection(url).catch((error) => {
+		await recordConnection(url, { readOnly, name }).catch((error) => {
 			// The connection works; only remembering it failed.
 			writeOperationalLog("warn", "connection_save_failed", errorFields(error));
 		});
@@ -134,6 +214,7 @@ const toSummary = (saved: SavedConnection): ConnectionSummarySchemaType | null =
 		lastUsedAt,
 		dbType,
 		maskedUrl: maskConnectionUrl(saved.url),
+		isSample: isSampleDatabaseUrl(saved.url),
 	};
 };
 
@@ -158,6 +239,7 @@ export const getConnectionsState = async (
 			id: saved.find((c) => sameConnection(c.url, open.url))?.id ?? null,
 			dbType: open.dbType,
 			connectionId,
+			readOnly: open.readOnly,
 		},
 	};
 };

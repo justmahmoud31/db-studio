@@ -32,6 +32,7 @@ import {
 } from "react";
 import { useHotkeys } from "react-hotkeys-hook";
 import type { NavigationDirection, TableRecord } from "@/features/tables/table.type";
+import { isMac } from "@/lib/platform";
 import { usePersonalPreferencesStore } from "@/stores/personal-preferences.store";
 import { hasTimeOfDay, parseDateValue, toDateValue } from "@/utils/date-values";
 import { formatCellValue } from "@/utils/format-cell-value";
@@ -143,6 +144,7 @@ interface CellVariantProps<TData> {
 	columnId: string;
 	isEditing: boolean;
 	isFocused: boolean;
+	isTabStop: boolean;
 	isSelected: boolean;
 }
 
@@ -154,6 +156,7 @@ export const TableTextCell = memo(
 		columnId,
 		isEditing,
 		isFocused,
+		isTabStop,
 		isSelected,
 		renderValue,
 	}: CellVariantProps<TableRecord> & {
@@ -297,6 +300,7 @@ export const TableTextCell = memo(
 						columnId={columnId}
 						isEditing={isEditing}
 						isFocused={isFocused}
+						isTabStop={isTabStop}
 						isSelected={isSelected}
 						editorOpen={open}
 					>
@@ -359,7 +363,7 @@ export const TableTextCell = memo(
 						onClick={() => onSave()}
 					>
 						<Kbd className="h-4 min-w-4">↵</Kbd>
-						Save
+						Apply
 					</Button>
 				</div>
 			</CellPopover>
@@ -389,6 +393,7 @@ export const TableNumberCell = memo(
 		columnId,
 		isEditing,
 		isFocused,
+		isTabStop,
 		isSelected,
 	}: CellVariantProps<TableRecord>) => {
 		const { setUpdate, clearUpdate, getUpdate } = useUpdateCellStore();
@@ -503,6 +508,7 @@ export const TableNumberCell = memo(
 				columnId={columnId}
 				isEditing={isEditing}
 				isFocused={isFocused}
+				isTabStop={isTabStop}
 				isSelected={isSelected}
 			>
 				{open ? (
@@ -542,6 +548,7 @@ const TableSelectCell = memo(
 		columnId,
 		isEditing,
 		isFocused,
+		isTabStop,
 		isSelected,
 		options,
 		toOption,
@@ -582,6 +589,7 @@ const TableSelectCell = memo(
 				columnId={columnId}
 				isEditing={isEditing}
 				isFocused={isFocused}
+				isTabStop={isTabStop}
 				isSelected={isSelected}
 				className="p-0!"
 			>
@@ -670,6 +678,7 @@ export const TableDateCell = memo(
 		columnId,
 		isEditing,
 		isFocused,
+		isTabStop,
 		isSelected,
 	}: CellVariantProps<TableRecord>) => {
 		const { setUpdate, clearUpdate, getUpdate } = useUpdateCellStore();
@@ -713,6 +722,7 @@ export const TableDateCell = memo(
 		}, [rowData, columnName, clearUpdate, meta]);
 
 		// Keys inside the picker reach the wrapper through the portal. Escape is the picker's.
+		// Enter and Tab in its text field commit the typed date first.
 		const onWrapperKeyDown = useCallback(
 			(event: KeyboardEvent<HTMLDivElement>) => {
 				if (!isEditing) return;
@@ -755,6 +765,7 @@ export const TableDateCell = memo(
 				columnId={columnId}
 				isEditing={isEditing}
 				isFocused={isFocused}
+				isTabStop={isTabStop}
 				isSelected={isSelected}
 				onKeyDown={onWrapperKeyDown}
 				className={isEditing ? "p-0!" : undefined}
@@ -797,6 +808,7 @@ export const TableJsonCell = memo(
 		columnId,
 		isEditing,
 		isFocused,
+		isTabStop,
 		isSelected,
 	}: CellVariantProps<TableRecord>) => {
 		const { setUpdate, clearUpdate, getUpdate } = useUpdateCellStore();
@@ -930,6 +942,7 @@ export const TableJsonCell = memo(
 						columnId={columnId}
 						isEditing={isEditing}
 						isFocused={isFocused}
+						isTabStop={isTabStop}
 						isSelected={isSelected}
 						editorOpen={open}
 					>
@@ -958,8 +971,8 @@ export const TableJsonCell = memo(
 						onClick={onSave}
 						className="rounded-none justify-start text-xs py-4 px-2"
 					>
-						<Kbd className="text-xs font-normal">⌘↵</Kbd>
-						<span className="ml-1 text-xs">Save Changes</span>
+						<Kbd className="text-xs font-normal">{isMac ? "⌘↵" : "Ctrl↵"}</Kbd>
+						<span className="ml-1 text-xs">Apply</span>
 					</Button>
 
 					<Button

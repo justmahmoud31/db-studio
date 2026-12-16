@@ -185,6 +185,9 @@ export class PgAdapter extends SqlAdapter<PgQueryable> {
 		// undefined_table: dropped, renamed, or a stale URL after switching databases.
 		if (e.code === "42P01") return { status: 404 };
 
+		// invalid_catalog_name: the database was dropped while open, or a stale ?db= names it.
+		if (e.code === "3D000") return { status: 404 };
+
 		const status = STATUS_BY_SQLSTATE_CLASS[e.code?.slice(0, 2) ?? ""];
 
 		return status ? { status } : undefined;
@@ -327,6 +330,13 @@ export class PgAdapter extends SqlAdapter<PgQueryable> {
 			WHERE p.prokind IN ('f', 'p')
 				AND n.nspname NOT IN ('pg_catalog', 'information_schema')
 				AND n.nspname NOT LIKE 'pg_toast%'
+				-- Functions an extension installed (pgcrypto, PostGIS, …) are not the user's routines.
+				AND NOT EXISTS (
+					SELECT 1 FROM pg_catalog.pg_depend d
+					WHERE d.classid = 'pg_catalog.pg_proc'::regclass
+						AND d.objid = p.oid
+						AND d.deptype = 'e'
+				)
 			ORDER BY n.nspname, p.proname, signature
 		`);
 
@@ -766,6 +776,11 @@ export class PgAdapter extends SqlAdapter<PgQueryable> {
 				return logsUnavailable(
 					"Reading the server log needs superuser, or: GRANT pg_monitor, pg_read_server_files TO <user>;",
 				);
+			}
+
+			// The file is missing or unreadable (class 58), or the server failed to read it (XX000).
+			if (isPgError(e) && (e.code === "XX000" || e.code?.startsWith("58"))) {
+				return logsUnavailable(`PostgreSQL could not read its log file: ${e.message}`);
 			}
 
 			throw e;

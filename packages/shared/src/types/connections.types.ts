@@ -27,6 +27,8 @@ export const connectionSummarySchema = z.object({
 	dbType: databaseTypeSchema,
 	/** The URL with its password and auth token replaced by `••••`. */
 	maskedUrl: z.string(),
+	/** The bundled sample database, which the app can reset to its seeded rows. */
+	isSample: z.boolean(),
 });
 
 export type ConnectionSummarySchemaType = z.infer<typeof connectionSummarySchema>;
@@ -44,6 +46,8 @@ export const connectionsStateSchema = z.object({
 			id: z.string().nullable(),
 			dbType: databaseTypeSchema,
 			connectionId: z.string(),
+			/** The session refuses writes, so the app offers none. */
+			readOnly: z.boolean(),
 		})
 		.nullable(),
 });
@@ -52,7 +56,11 @@ export type ConnectionsStateSchemaType = z.infer<typeof connectionsStateSchema>;
 
 export const connectUrlSchema = z.object({
 	url: z.string().trim().min(1, "Paste a connection URL"),
+	/** Open in a read-only session and save the connection read-only. */
+	readOnly: z.boolean().optional(),
 });
+
+export type ConnectUrlSchemaType = z.infer<typeof connectUrlSchema>;
 
 export const updateConnectionSchema = z.object({
 	name: z.string().trim().min(1, "Name is required").max(100).optional(),
